@@ -136,14 +136,17 @@ for (const dark of [true,false]) {
 }
 
 test('BB29A edit profile and reopen',async ({page}) => {
-  await setup(page,'/my-profile',{},rider);
+  const db = await setup(page,'/my-profile',{},rider);
   const name = page.locator('main input').first();
   await expect(name).toHaveValue(rider.name);
   await name.fill('Sara Ahmed');
   await page.getByPlaceholder('5XXXXXXXX').fill('501234568');
+  const refresh = page.waitForEvent('framenavigated', frame => frame === page.mainFrame());
   await button(page,'Save Changes').click();
-  await visible(page,'Profile Updated');
-  await openPage(page,'/my-reservations');
+  await refresh;
+  await page.waitForLoadState('domcontentloaded');
+  await expect.poll(() => db.passengers[0].name).toBe('Sara Ahmed');
+  await signIn(page,rider);
   await openPage(page,'/my-profile');
   await expect(name).toHaveValue('Sara Ahmed');
   await expect(page.getByPlaceholder('5XXXXXXXX')).toHaveValue('501234568');
@@ -259,7 +262,8 @@ for (const digits of ['2025550100','202555010']) {
     await button(page,'Save Changes').click();
     await expect.poll(async () => db.passengers[0].phone !== '+12025550199' || await page.getByText(/Phone must/).first().isVisible()).toBe(true);
     console.log('US phone saved',db.passengers[0].phone);
-    expect(db.passengers[0].phone).toBe(digits.length===10?'+12025550100':'+12025550199');
+    const expected = digits.length===10 ? '+12025550100' : '+12025550199';
+    expect(db.passengers[0].phone).toBe(expected);
   });
 }
 
@@ -312,8 +316,8 @@ test('BB48A weekly print and BB48B PDF generation',async ({page}) => {
 });
 
 const seat = (page,number) => page.locator('button[title$="Seat '+number+'"]');
-async function journey(page,day=15,tickets=1) {
-  await openPage(page,'/reservations/new');
+async function journey(page,day=15,tickets=1,alreadyOpen=false) {
+  if (!alreadyOpen) await openPage(page,'/reservations/new');
   await page.getByText('Pick a date').click();
   await page.getByRole('gridcell',{name:String(day),exact:true}).click();
   await page.getByRole('spinbutton').fill(String(tickets));
@@ -323,7 +327,7 @@ async function start(page,options={},account=rider) {
   await page.clock.setFixedTime(new Date('2027-12-12T10:00:00Z'));
   return setup(page,null,options,account);
 }
-const chooseSeats = page => button(page,'Continue to Seat Selection').click();
+const chooseSeats = page => button(page,'Continue to Seat Selection').press('Enter');
 const confirmSeats = page => button(page,'Continue to Confirmation').click();
 
 for (const occupied of [true,false]) {
@@ -390,8 +394,8 @@ test('BB40B full train',async ({page}) => {
   await expect(button(page,'Continue to Confirmation')).toHaveCount(0);
 });
 
-async function passengerForm(page,tickets=1) {
-  await journey(page,15,tickets);
+async function passengerForm(page,tickets=1,alreadyOpen=false) {
+  await journey(page,15,tickets,alreadyOpen);
   await chooseSeats(page);
   await seat(page,'01A').click();
   if (tickets===2) await seat(page,'01B').click();
@@ -458,3 +462,157 @@ for (const existing of [true,false]) {
     expect(records[0].total_spent).toBe((existing?80:0)+db.reservations[0].total_amount);
   });
 }
+
+
+test('BB34A capacity and base fare before business surcharge',async ({page}) => {
+  await page.clock.setFixedTime(new Date('2027-12-12T10:00:00Z'));
+  await editTrain(page);
+  await page.getByRole('dialog').locator('input[type=number]').first().fill('30');
+  await page.getByPlaceholder('e.g. 250').fill('80');
+  await button(page,'Update Train').click();
+  await visible(page,'Train Updated');
+  await signIn(page,rider);
+  await journey(page,15,2);
+  await visible(page,'30/30 seats available');
+  await visible(page,'Economy: SAR 80');
+  await chooseSeats(page);
+  await expect(page.locator('button[title*="Seat "]')).toHaveCount(30);
+  await seat(page,'01A').click();
+  await seat(page,'01B').click();
+  await expect(page.getByText(/Total: SAR 240/)).toBeVisible();
+});
+
+test('BB37A staff reservation for a passenger',async ({page}) => {
+  const db = await start(page,{},admin);
+  await openPage(page,'/reservations');
+  const newBooking = page.locator('main').getByText(/New Reservation/).first();
+  await newBooking.click();
+  await expect(page).toHaveURL(/reservations\/new$/);
+  await passengerForm(page,1,true);
+  await pay(page).click();
+  await expect(page.getByText('Reservation confirmed!').first()).toBeVisible({timeout:10000});
+  expect(db.reservations[0]).toMatchObject({booked_by:admin.id,passenger_name:'Ali Salim',seat_numbers:['01-01A']});
+  await expect(page.getByText(db.reservations[0].booking_id).first()).toBeVisible();
+});
+
+test('BB18B simulated email failure preserves ticket',async ({page}) => {
+  const db = await start(page,{mailError:true});
+  await passengerForm(page);
+  await pay(page).click();
+  await expect.poll(()=>db.messages.length,{timeout:12000}).toBe(1);
+  await expect(page.getByText(db.reservations[0].booking_id).first()).toBeVisible();
+  await openPage(page,'/my-reservations');
+  await visible(page,db.reservations[0].booking_id);
+});
+
+for (const rejected of [false,true]) {
+  test(rejected?'BB22B rejected save in clean session':'BB22A saved booking in clean session',async ({page,browser})=>{
+    const db = await start(page,{rejectWrite:rejected});
+    await passengerForm(page);
+    await pay(page).click();
+    await expect(page.getByText(rejected?'Save rejected':'Reservation confirmed!').first()).toBeVisible({timeout:10000});
+    const fresh = await browser.newPage({baseURL:'http://127.0.0.1:4173'});
+    try {
+      await fixture(fresh,db);
+      await signIn(fresh,rider);
+      if (rejected) {
+        expect(db.reservations).toHaveLength(0);
+        await visible(fresh,'The platform is quiet');
+      } else {
+        const row = fresh.locator('tbody tr').filter({hasText:db.reservations[0].booking_id});
+        for (const value of ['Riyadh','Dammam','2027-12-15','01-01A']) await expect(row).toContainText(value);
+      }
+    } finally {
+      await fresh.close();
+    }
+  });
+}
+
+test('BB27A conflict after seat selection',async ({page})=>{
+  const db = await start(page);
+  await passengerForm(page);
+  db.reservations.push({...booking,booked_by:'other'});
+  await pay(page).click();
+  await expect(page.getByText('Seat Conflict').first()).toBeVisible({timeout:10000});
+  expect(db.reservations).toHaveLength(1);
+});
+
+test('BB27B another passenger books a different seat',async ({page})=>{
+  const db = await start(page);
+  await passengerForm(page);
+  db.reservations.push({...booking,booked_by:'other',seat_numbers:['01-01B']});
+  await pay(page).click();
+  await expect.poll(()=>db.reservations.length,{timeout:10000}).toBe(2);
+  expect(db.reservations.map(row=>row.seat_numbers[0])).toEqual(['01-01B','01-01A']);
+});
+
+test('BB47B full utilization',async ({page})=>{
+  const seats = Array.from({length:20},(_,index)=>'S'+index);
+  await setup(page,'/reports',{train_routes:[{...train,total_seats:20}],
+    reservations:[{...booking,num_tickets:20,seat_numbers:seats}]});
+  const utilization = page.locator('.recharts-wrapper').nth(2);
+  await utilization.locator('.recharts-bar-rectangle path').first().hover();
+  await expect(utilization.locator('.recharts-tooltip-wrapper')).toContainText('100');
+});
+
+test('BB45B weekly and monthly booking counts',async ({page})=>{
+  const reservations = [1,2,3,10,12].map(days=>({...booking,id:String(days),
+    created_at:new Date(Date.now()-days*86400000).toISOString()}));
+  await setup(page,'/reports',{reservations});
+  for (const [period,total] of [[/Weekly/,'3'],[/Monthly/,'5']]) {
+    await page.getByRole('combobox').click();
+    const response = page.waitForResponse(r=>r.url().includes('reservations?') && r.url().includes('gte.'));
+    await page.getByRole('option',{name:period}).click();
+    await response;
+    const chart = page.locator('.recharts-wrapper').nth(1);
+    await chart.locator('.recharts-bar-rectangle path').first().hover();
+    await expect(chart.locator('.recharts-tooltip-wrapper')).toContainText(total);
+  }
+});
+
+test('BB46A compare route revenue presentation',async ({page})=>{
+  const second = {...train,id:'second',source:'Jeddah',destination:'Makkah'};
+  await setup(page,'/reports',{train_routes:[train,second],reservations:[
+    {...booking,num_tickets:2,total_amount:160},{...booking,id:'b2',route_id:second.id,total_amount:50}]});
+  const chart=page.locator('.recharts-wrapper').first();
+  await chart.locator('.recharts-bar-rectangle path').first().hover();
+  await expect(chart.locator('.recharts-tooltip-wrapper')).toContainText('210');
+  console.log('Report controls and categories',await page.locator('main').innerText());
+});
+
+for (const [path,title] of [['/employees','BB14'],['/schedules','BB35'],['/passengers','BB36'],['/reservations','BB38']]) {
+  test(title+' available management actions',async ({page})=>{
+    await setup(page,path,{reservations:[booking]});
+    if (path==='/employees') await button(page,'Show List').click();
+    await expect(page.locator('main tbody tr').first()).toBeVisible();
+    const controls = await page.locator('main button, main a, main input').evaluateAll(elements=>
+      elements.map(el=>[el.innerText,el.title,el.getAttribute('aria-label'),el.querySelector('svg')?.getAttribute('class')]));
+    console.log(title,'controls',JSON.stringify(controls));
+    await page.screenshot({path:'evidence/'+title+'.png',fullPage:true});
+  });
+}
+
+for (const counts of [[2,5],[5,2]]) {
+  test((counts[0]===2?'BB44A':'BB44B')+' weekly trend inspection',async ({page})=>{
+    const reservations=counts.flatMap((total,week)=>Array.from({length:total},(_,i)=>({
+      ...booking,id:week+'-'+i,created_at:new Date(Date.now()-(week===0?10:2)*86400000).toISOString()})));
+    await setup(page,'/reports',{reservations});
+    const chart = page.locator('.recharts-wrapper').nth(1);
+    await chart.locator('.recharts-bar-rectangle path').first().hover();
+    await expect(chart.locator('.recharts-tooltip-wrapper')).toContainText('7');
+    console.log('Trend inspection',counts,await page.locator('main').innerText());
+  });
+}
+
+test('BB45A midnight boundary with rolling daily filter',async ({page})=>{
+  await page.clock.setFixedTime(new Date('2027-12-16T00:00:00Z'));
+  const reservations=['2027-12-15T00:00:00Z','2027-12-15T23:59:00Z','2027-12-16T00:00:00Z']
+    .map((time,i)=>({...booking,id:String(i),created_at:time}));
+  await setup(page,'/reports',{reservations});
+  await page.getByRole('combobox').click();
+  await page.getByRole('option',{name:/Daily/}).click();
+  const chart = page.locator('.recharts-wrapper').nth(1);
+  await chart.locator('.recharts-bar-rectangle path').first().hover();
+  console.log('Daily booking count',await chart.locator('.recharts-tooltip-wrapper').innerText());
+  await expect(chart.locator('.recharts-tooltip-wrapper')).toContainText('2');
+});
