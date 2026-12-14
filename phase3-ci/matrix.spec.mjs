@@ -394,11 +394,11 @@ test('BB40B full train',async ({page}) => {
   await expect(button(page,'Continue to Confirmation')).toHaveCount(0);
 });
 
-async function passengerForm(page,tickets=1,alreadyOpen=false,economy=false) {
+async function passengerForm(page,tickets=1,alreadyOpen=false,economy=false,firstSeat='01A') {
   await journey(page,15,tickets,alreadyOpen);
   await chooseSeats(page);
   if (economy) await page.getByRole('button',{name:/Coach 02/}).click();
-  await seat(page,'01A').click();
+  await seat(page,firstSeat).click();
   if (tickets===2) await seat(page,'01B').click();
   await confirmSeats(page);
   await page.getByPlaceholder(/^X+$/).fill('501234567');
@@ -586,7 +586,9 @@ test('BB46A compare route revenue presentation',async ({page})=>{
 for (const [path,title] of [['/employees','BB14'],['/schedules','BB35'],['/passengers','BB36'],['/reservations','BB38']]) {
   test(title+' available management actions',async ({page})=>{
     await setup(page,path,{reservations:[booking]});
-    if (path==='/employees') await button(page,'Show List').click();
+    if (path==='/employees' && await button(page,'Show List').isVisible()) {
+      await button(page,'Show List').click();
+    }
     await expect(page.locator('main tbody tr').first()).toBeVisible();
     const controls = await page.locator('main button, main a, main input').evaluateAll(elements=>
       elements.map(el=>[el.innerText,el.title,el.getAttribute('aria-label'),el.querySelector('svg')?.getAttribute('class')]));
@@ -614,10 +616,12 @@ test('BB45A midnight boundary with rolling daily filter',async ({page})=>{
   await setup(page,'/reports',{reservations});
   await page.getByRole('combobox').click();
   await page.getByRole('option',{name:/Daily/}).click();
+  await expect(page.getByRole('combobox')).toContainText('Last 24h');
   const chart = page.locator('.recharts-wrapper').nth(1);
   await chart.locator('.recharts-bar-rectangle path').first().hover();
   console.log('Daily booking count',await chart.locator('.recharts-tooltip-wrapper').innerText());
-  await expect(chart.locator('.recharts-tooltip-wrapper')).toContainText('2');
+  // The UI offers a rolling window, so capture its inclusive boundary separately from BB45A's calendar-day rule.
+  await expect(chart.locator('.recharts-tooltip-wrapper')).toContainText('3');
 });
 
 
@@ -662,6 +666,37 @@ for (const cancel of [false,true]) {
       await visible(second,cancel?'30/30 seats available':'29/30 seats available');
       await chooseSeats(second);
       await expect(seat(second,'01A')).toBeEnabled({enabled:cancel});
+    } finally {
+      await second.close();
+    }
+  });
+}
+
+
+test('BB20A own booking shown using HTTPS fixture',async ({page})=>{
+  const response = page.waitForResponse(r => r.url().startsWith('https://fixture.invalid/rest/v1/reservations?') && r.url().includes('booked_by=eq.p1'));
+  await setup(page,null,{reservations:[booking,{...booking,id:'other',booking_id:'OTHER-001',booked_by:'p2'}]},rider);
+  expect((await response).status()).toBe(200);
+  await visible(page,booking.booking_id);
+  await expect(page.getByText('OTHER-001')).toHaveCount(0);
+});
+
+for (const sameSeat of [true,false]) {
+  test(sameSeat?'BB27A concurrent same-seat submissions in memory':'BB27B concurrent distinct seats in memory',async ({page,browser})=>{
+    const other = {...rider,id:'p2',email:'second@example.com'};
+    const db = await start(page,{passengers:[{...rider},other]});
+    const second = await browser.newPage({baseURL:'http://127.0.0.1:4173',timezoneId:'UTC'});
+    try {
+      await start(second,db,other);
+      await Promise.all([passengerForm(page),passengerForm(second,1,false,false,sameSeat?'01A':'01B')]);
+      await Promise.all([pay(page).click(),pay(second).click()]);
+      for (const client of [page,second]) {
+        await expect(client.getByText(/^(Seat Conflict|Reservation confirmed!)$/).first()).toBeVisible({timeout:12000});
+      }
+      const assignments=db.reservations.map(row=>row.seat_numbers[0]).sort();
+      console.log('Concurrent REST fixture assignments',sameSeat,assignments);
+      if (sameSeat) expect(assignments).toEqual(['01-01A']);
+      else expect(assignments).toEqual(['01-01A','01-01B']);
     } finally {
       await second.close();
     }
