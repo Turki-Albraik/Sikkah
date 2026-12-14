@@ -1,0 +1,102 @@
+name: Sikkah Phase 3
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      VITE_SUPABASE_URL: https://fixture.invalid
+      VITE_SUPABASE_PUBLISHABLE_KEY: synthetic-test-key
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install dependencies and build Sikkah
+        run: |
+          mkdir -p evidence
+          # Reconcile the baseline lockfile in the disposable runner only.
+          npm install --package-lock-only --no-audit --no-fund
+          npm ci --no-audit --no-fund
+          npm run build
+          npx --no-install playwright install --with-deps chromium
+
+      - name: Run existing Vitest suite
+        id: unit
+        run: npm test -- --reporter=default --reporter=junit --outputFile.junit=evidence/vitest.xml
+
+      - name: Functional and responsive browser tests
+        if: always() && steps.unit.outcome != 'skipped' && !cancelled()
+        run: |
+          mkdir -p phase3-ci
+          cat > phase3-ci/playwright.config.mjs <<'JS'
+          import { defineConfig } from '@playwright/test';
+          export default defineConfig({
+            webServer: {
+              command: 'npm run preview -- --host 127.0.0.1 --port 4173 --strictPort',
+              cwd: process.cwd(),
+              url: 'http://127.0.0.1:4173',
+            },
+            use: { baseURL: 'http://127.0.0.1:4173', screenshot: 'only-on-failure' },
+            reporter: [
+              ['list'],
+              ['json', { outputFile: 'evidence/browser.json' }],
+              ['html', { outputFolder: 'evidence/html', open: 'never' }],
+            ],
+          });
+          JS
+          cat > phase3-ci/login.spec.mjs <<'JS'
+          import { test, expect } from '@playwright/test';
+
+          test('BB15A: signed-out schedule access redirects to login', async ({ page }) => {
+            await page.goto('/schedules');
+            await expect(page).toHaveURL('http://127.0.0.1:4173/login');
+            await expect(page.locator('#employeeId')).toBeVisible();
+          });
+
+          test('Empty submission shows the required fields message', async ({ page }) => {
+            await page.goto('/login');
+            await page.getByRole('button', { name: 'Sign In', exact: true }).click();
+            await expect(page.getByText('Please enter both ID and password').first()).toBeVisible();
+          });
+
+          test('Password visibility can be toggled and restored', async ({ page }) => {
+            await page.goto('/login');
+            const field = page.locator('#password');
+            await expect(field).toHaveAttribute('type', 'password');
+            await page.getByRole('button', { name: 'Show password' }).click();
+            await expect(field).toHaveAttribute('type', 'text');
+            await page.getByRole('button', { name: 'Hide password' }).click();
+            await expect(field).toHaveAttribute('type', 'password');
+          });
+
+          for (const width of [390, 1366]) {
+            test('Responsive login at ' + width + 'px', async ({ page }) => {
+              await page.setViewportSize({ width, height: 844 });
+              await page.goto('/login');
+              for (const selector of ['#employeeId', '#password', 'button[type=submit]']) {
+                const control = page.locator(selector);
+                await expect(control).toBeVisible();
+                await expect(control).toBeInViewport({ ratio: 0.99 });
+              }
+              const overflow = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth);
+              expect(overflow).toBe(false);
+              await page.screenshot({ path: 'evidence/login-' + width + '.png' });
+            });
+          }
+          JS
+          npx --no-install playwright test --config phase3-ci/playwright.config.mjs
+
+      - name: Save test reports and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sikkah-phase3-test-evidence
+          path: evidence/
+          if-no-files-found: warn
