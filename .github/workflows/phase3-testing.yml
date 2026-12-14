@@ -46,8 +46,8 @@ jobs:
             use: { baseURL: 'http://127.0.0.1:4173', screenshot: 'only-on-failure' },
             reporter: [
               ['list'],
-              ['json', { outputFile: 'evidence/browser.json' }],
-              ['html', { outputFolder: 'evidence/html', open: 'never' }],
+              ['json', { outputFile: process.cwd() + '/evidence/browser.json' }],
+              ['html', { outputFolder: process.cwd() + '/evidence/html', open: 'never' }],
             ],
           });
           JS
