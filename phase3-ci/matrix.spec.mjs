@@ -394,9 +394,10 @@ test('BB40B full train',async ({page}) => {
   await expect(button(page,'Continue to Confirmation')).toHaveCount(0);
 });
 
-async function passengerForm(page,tickets=1,alreadyOpen=false) {
+async function passengerForm(page,tickets=1,alreadyOpen=false,economy=false) {
   await journey(page,15,tickets,alreadyOpen);
   await chooseSeats(page);
+  if (economy) await page.getByRole('button',{name:/Coach 02/}).click();
   await seat(page,'01A').click();
   if (tickets===2) await seat(page,'01B').click();
   await confirmSeats(page);
@@ -449,8 +450,10 @@ test('BB41A confirm two seats and check inventory',async ({page}) => {
 for (const existing of [true,false]) {
   test(existing?'BB43B repeat passenger':'BB43A new passenger and BB18A email request',async ({page}) => {
     const passenger = {...rider,id:'p2',name:'Ali Salim',email:'ali@example.com'};
-    const db = await start(page,{passengers:existing?[{...rider},passenger]:[{...rider}]});
-    await passengerForm(page);
+    const db = await start(page,{train_routes:[{...train,total_seats:120}],
+      passengers:existing?[{...rider},passenger]:[{...rider}]});
+    await passengerForm(page,1,false,true);
+    await expect(pay(page)).toContainText('SAR 80');
     await pay(page).click();
     await expect.poll(()=>db.messages.length,{timeout:12000}).toBe(1);
     const records = db.passengers.filter(row=>row.email===passenger.email);
@@ -616,3 +619,51 @@ test('BB45A midnight boundary with rolling daily filter',async ({page})=>{
   console.log('Daily booking count',await chart.locator('.recharts-tooltip-wrapper').innerText());
   await expect(chart.locator('.recharts-tooltip-wrapper')).toContainText('2');
 });
+
+
+test('BB37B staff booking missing passenger name',async ({page}) => {
+  const db = await start(page,{},admin);
+  await openPage(page,'/reservations');
+  await page.locator('main').getByText(/New Reservation/).first().click();
+  await passengerForm(page,1,true);
+  await page.getByPlaceholder('e.g. Ahmed Al-Farsi').clear();
+  await expect(pay(page)).toBeDisabled();
+  await expect(page.getByText(/Passenger 1: Name is required/)).toBeVisible();
+  expect(db.reservations).toHaveLength(0);
+});
+
+// Check the observable seat state with two independent Chromium contexts.
+// Both clients read the same in-memory records. No live Supabase channel is connected.
+for (const cancel of [false,true]) {
+  test(cancel?'BB42B open map after cancellation':'BB42A open map after booking',async ({page,browser})=>{
+    const other = {...rider,id:'p2',email:'second@example.com'};
+    const db = await start(page,{passengers:[{...rider},other],reservations:cancel?[{...booking}]:[]});
+    const second = await browser.newPage({baseURL:'http://127.0.0.1:4173',timezoneId:'UTC'});
+    try {
+      await start(second,db,other);
+      await journey(second);
+      await visible(second,cancel?'29/30 seats available':'30/30 seats available');
+      await chooseSeats(second);
+      await expect(seat(second,'01A')).toBeEnabled({enabled:!cancel});
+      if (cancel) {
+        page.once('dialog',dialog=>dialog.accept());
+        await page.getByTitle('Cancel',{exact:true}).click();
+        await visible(page,'Cancelled');
+      } else {
+        await passengerForm(page);
+        await pay(page).click();
+        await expect.poll(()=>db.reservations.length,{timeout:10000}).toBe(1);
+      }
+      const changed = await expect(seat(second,'01A')).toBeEnabled({enabled:cancel,timeout:3000})
+        .then(()=>true,()=>false);
+      console.log('Map updated automatically in REST fixture',cancel?'BB42B':'BB42A',changed);
+      await openPage(second,'/my-reservations');
+      await journey(second);
+      await visible(second,cancel?'30/30 seats available':'29/30 seats available');
+      await chooseSeats(second);
+      await expect(seat(second,'01A')).toBeEnabled({enabled:cancel});
+    } finally {
+      await second.close();
+    }
+  });
+}
